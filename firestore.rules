@@ -1,0 +1,27 @@
+rules_version = '2';
+
+// AIUB Notices - Firestore security rules.
+//
+// The Android app is read-only: anyone may read published notices
+// (they are public information mirrored from aiub.edu), but no client
+// may write. The watcher writes with the Firebase Admin SDK using a
+// service account, which bypasses these rules entirely - that is the
+// only write path. Every other collection/path is denied by default.
+//
+// Deploy:  cd watcher && firebase deploy --only firestore:rules
+// (see docs/DEPLOYMENT.md). Keep the deny-by-default catch-all.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    match /notices/{noticeId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // Deny everything else: no other collections exist in this project.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

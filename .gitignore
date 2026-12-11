@@ -1,0 +1,19 @@
+# Secrets and signing material - never commit these.
+google-services.json
+**/google-services.json
+*service-account*.json
+service-account*.json
+*firebase-adminsdk*.json
+*.jks
+*.keystore
+key.properties
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+.firebaserc
