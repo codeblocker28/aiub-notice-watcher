@@ -310,11 +310,28 @@ def init_firebase():
     return firestore.client(), messaging, firestore
 
 
-def send_push(messaging, notice: dict, topic: str) -> str:
+def send_topic_push(messaging, notice: dict, topic: str) -> str:
     message = messaging.Message(
         notification=messaging.Notification(
             title=notice["title"][:100],
             body=(notice.get("summary") or notice["title"])[:200],
+        ),
+        # Heads-up banner reliability: high-priority delivery + the
+        # IMPORTANCE_HIGH channel "notices_high_v2" (see android-app).
+        # channel_id here is what the system uses when the app is
+        # backgrounded/killed and the tray renders the payload itself.
+        android=messaging.AndroidConfig(
+            priority="high",
+            notification=messaging.AndroidNotification(
+                channel_id="notices_high_v2",
+                default_sound=True,
+                default_vibrate_timings=True,
+                # NOTE: firebase-admin (Python) 6.x has no
+                # messaging.NotificationPriority enum / notification_priority
+                # kwarg; the equivalent is AndroidNotification(priority="high")
+                # ("default|min|low|high|max|normal"), verified against 6.9.
+                priority="high",
+            ),
         ),
         data={
             "noticeId": notice["id"],
@@ -381,7 +398,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"saved {ref.notice_id[:12]}… {notice['title'][:80]}")
         if not args.no_notify:
             try:
-                message_id = send_push(messaging, notice, args.topic)
+                message_id = send_topic_push(messaging, notice, args.topic)
                 pushed += 1
                 print(f"  pushed -> topic {args.topic}: {message_id}")
             except Exception as exc:  # doc is saved; a missed push is logged, not retried
