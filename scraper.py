@@ -52,6 +52,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import unicodedata
@@ -83,6 +84,16 @@ UPLOADS_PATH_FRAGMENT = "/files/uploads/"
 # Only ever store/notify links on the real AIUB host (http is upgraded to https).
 ALLOWED_HOSTS = {"www.aiub.edu"}
 MAX_SUMMARY_CHARS = 10_000  # stay far below the Firestore 1 MiB document limit
+# Caps for every other scraped field, for the same reason: an oversized
+# title/field would make the Firestore .set() fail the whole run, and an
+# unbounded page could exhaust memory (see fetch()).
+MAX_TITLE_CHARS = 500
+MAX_DATE_CHARS = 64
+MAX_ATTACHMENTS = 50
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB per fetched page, streamed
+MAX_REDIRECTS = 5
+# FCM topic names: https://firebase.google.com/docs/cloud-messaging/topic-messaging
+TOPIC_RE = re.compile(r"^[A-Za-z0-9\-_.~%]{1,900}$")
 
 
 @dataclass(frozen=True)
@@ -132,6 +143,24 @@ def collapse(text: str) -> str:
     return sanitize_text(text)
 
 
+def _cap(text: str, limit: int) -> str:
+    """Truncate to [limit] chars (bounds every stored field; see constants)."""
+    return text[:limit] if len(text) > limit else text
+
+
+def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    """Parse an integer env var, falling back to [default] when unset/invalid
+    and clamping to [minimum, maximum] (a typo must not turn into a huge scan)."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, min(maximum, value))
+
+
 def aiub_https_url(url: str, base: str = BASE_URL) -> str | None:
     """Resolve [url] against [base]; return it only if it is an AIUB URL.
 
@@ -139,12 +168,28 @@ def aiub_https_url(url: str, base: str = BASE_URL) -> str | None:
     (javascript:, file:, intent:, look-alike domains, URLs with userinfo)
     returns None and must be dropped by callers.
     """
+    # Reject whitespace/control/backslash anywhere: browsers and other URL
+    # parsers strip or reinterpret these, which is how parser-differential
+    # bypasses (e.g. "https://www.aiub.edu\\@evil.example") happen.
+    if not url or any(
+        ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch == "\\"
+        for ch in url
+    ):
+        return None
     parsed = urlparse(urljoin(base, url))
     if parsed.scheme.lower() not in ("http", "https"):
         return None
     if parsed.hostname is None or parsed.hostname.lower() not in ALLOWED_HOSTS:
         return None
     if parsed.username or parsed.password:
+        return None
+    if "%" in parsed.netloc:  # percent-encoded host/authority confusion
+        return None
+    try:
+        port = parsed.port
+    except ValueError:  # malformed/out-of-range port
+        return None
+    if port not in (None, 443):
         return None
     return urlunparse(("https", parsed.netloc, parsed.path, parsed.params, parsed.query, ""))
 
@@ -157,13 +202,45 @@ def parse_list_date(date_raw: str) -> str:
         return ""
 
 
+def _fetch_once(session: requests.Session, url: str) -> str:
+    """One attempt: follow at most MAX_REDIRECTS redirects, each re-checked
+    against the AIUB allowlist (requests' automatic redirect following would
+    happily leave the allowlisted host), and cap the body at
+    MAX_RESPONSE_BYTES so a hostile/huge page cannot exhaust memory."""
+    current = aiub_https_url(url)
+    if current is None:
+        raise ValueError(f"refusing to fetch non-AIUB URL: {url[:200]!r}")
+    for _ in range(MAX_REDIRECTS + 1):
+        with session.get(
+            current, timeout=30, verify=True, allow_redirects=False, stream=True
+        ) as response:  # always verify TLS
+            if response.is_redirect:
+                location = response.headers.get("Location", "")
+                nxt = aiub_https_url(location, current) if location else None
+                if nxt is None:
+                    raise requests.RequestException(
+                        f"refusing redirect off the AIUB allowlist: {location[:200]!r}"
+                    )
+                current = nxt
+                continue
+            response.raise_for_status()
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=65_536):
+                body.extend(chunk)
+                if len(body) > MAX_RESPONSE_BYTES:
+                    raise requests.RequestException(
+                        f"response exceeds {MAX_RESPONSE_BYTES} bytes: {current}"
+                    )
+            encoding = response.encoding or response.apparent_encoding or "utf-8"
+            return bytes(body).decode(encoding, errors="replace")
+    raise requests.RequestException(f"too many redirects: {url[:200]!r}")
+
+
 def fetch(session: requests.Session, url: str, *, retries: int = 3) -> str:
     last_exc: Exception | None = None
     for attempt in range(retries):
         try:
-            response = session.get(url, timeout=30, verify=True)  # always verify TLS
-            response.raise_for_status()
-            return response.text
+            return _fetch_once(session, url)
         except requests.RequestException as exc:  # retry transient failures
             last_exc = exc
             if attempt + 1 < retries:
@@ -198,10 +275,10 @@ def parse_list_page(html: str, page_url: str) -> list[NoticeRef]:
             NoticeRef(
                 notice_id=nid,
                 details_url=details_url,
-                date_raw=date_raw,
+                date_raw=_cap(collapse(date_el.get_text(" ", strip=True)) if date_el else "", MAX_DATE_CHARS),
                 published_date=parse_list_date(date_raw),
-                truncated_title=collapse(title_el.get_text(" ", strip=True)) if title_el else "",
-                list_summary=collapse(desc_el.get_text(" ", strip=True)) if desc_el else "",
+                truncated_title=_cap(collapse(title_el.get_text(" ", strip=True)) if title_el else "", MAX_TITLE_CHARS),
+                list_summary=_cap(collapse(desc_el.get_text(" ", strip=True)) if desc_el else "", MAX_SUMMARY_CHARS),
             )
         )
     return refs
@@ -218,6 +295,7 @@ def parse_detail_page(html: str, ref: NoticeRef) -> dict:
         full_title = collapse(soup.title.get_text(" ", strip=True)).removesuffix("| AIUB").strip()
     else:
         full_title = ref.truncated_title
+    full_title = _cap(full_title, MAX_TITLE_CHARS)
 
     centre = None
     for selector in CENTRE_COLUMN_SELECTORS:
@@ -249,6 +327,8 @@ def parse_detail_page(html: str, ref: NoticeRef) -> dict:
             absolute = aiub_https_url(href, ref.details_url)
             if absolute is not None and absolute not in attachments:
                 attachments.append(absolute)
+                if len(attachments) >= MAX_ATTACHMENTS:
+                    break
     pdf_urls = [u for u in attachments if urlparse(u).path.lower().endswith(".pdf")]
 
     if ref.published_date:
@@ -300,7 +380,15 @@ def init_firebase():
         raw = os.environ.get("FIREBASE_SERVICE_ACCOUNT_JSON", "").strip()
         cred = None
         if raw.startswith("{"):
-            cred = credentials.Certificate(json.loads(raw))
+            try:
+                parsed_json = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                # Never echo the value: it is a credential.
+                raise ValueError(
+                    "FIREBASE_SERVICE_ACCOUNT_JSON looks like JSON but does not "
+                    "parse - check the secret value (contents not shown)"
+                ) from exc
+            cred = credentials.Certificate(parsed_json)
         elif raw and os.path.isfile(raw):
             cred = credentials.Certificate(raw)
         elif os.environ.get("GOOGLE_APPLICATION_CREDENTIALS"):
@@ -347,8 +435,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dry-run", action="store_true",
                         help="fetch + parse only; print what would be saved/sent (no Firebase)")
-    parser.add_argument("--pages", type=int, default=int(os.environ.get("AIUB_MAX_PAGES", "1")),
-                        help="list pages to scan (default: 1; env AIUB_MAX_PAGES)")
+    parser.add_argument("--pages", type=int, default=_env_int("AIUB_MAX_PAGES", 1, minimum=1, maximum=20),
+                        help="list pages to scan (default: 1; env AIUB_MAX_PAGES, clamped 1-20)")
     parser.add_argument("--limit", type=int, default=None, help="stop after N notices (testing)")
     parser.add_argument("--no-notify", action="store_true",
                         help="save to Firestore without sending FCM pushes (first-run seeding)")
@@ -357,10 +445,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="pause between Details-page fetches (default: 0.5)")
     args = parser.parse_args(argv)
 
+    if not TOPIC_RE.match(args.topic):
+        parser.error(f"invalid --topic {args.topic!r}: must match [A-Za-z0-9-_.~%]{{1,900}}")
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be >= 1")
+
     session = requests.Session()
     session.headers.update({"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"})
 
-    refs = collect_refs(session, pages=max(1, args.pages), limit=args.limit)
+    refs = collect_refs(session, pages=max(1, min(20, args.pages)), limit=args.limit)
     print(f"{len(refs)} unique notices on the scanned page(s)")
     if not refs:
         # A healthy page always has notices: 0 means the DOM changed (or the
