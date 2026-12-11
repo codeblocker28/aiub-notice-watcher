@@ -1,0 +1,38 @@
+name: Keep-alive
+
+# GitHub suspends scheduled workflows after 60 days without repository
+# activity. This weekly job checks the age of the latest commit and, only
+# when it is 45+ days old, pushes an empty heartbeat commit to reset the
+# inactivity timer. Otherwise it exits without creating a commit.
+
+on:
+  schedule:
+    - cron: "0 6 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Token must stay in .git/config so the job can push.
+          persist-credentials: true
+
+      - name: Heartbeat commit if repo inactive for 45+ days
+        run: |
+          last_commit=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          age_seconds=$((now - last_commit))
+          echo "Latest commit age: ${age_seconds}s (threshold: 3888000s / 45 days)"
+          if [ "$age_seconds" -ge 3888000 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "chore: keep scheduled watcher active"
+            git push
+          else
+            echo "Repository active recently; no heartbeat commit needed."
+          fi
