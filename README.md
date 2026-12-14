@@ -10,10 +10,22 @@ app**. New notices land on your phone in ~15 minutes, and everything works
 offline once synced.
 
 > 📱 **Download the Android app:**
-> **[AIUB-Notices-v1.0.0-release.apk](https://github.com/codeblocker28/aiub-notice-watcher/releases/download/v1.0.0/AIUB-Notices-v1.0.0-release.apk)**
+> **[AIUB-Notices-v1.1.0-release.apk](https://github.com/codeblocker28/aiub-notice-watcher/releases/latest/download/AIUB-Notices-v1.1.0-release.apk)**
 > (Android 8.0 / API 26 or later) — or browse the
 > [Releases page](https://github.com/codeblocker28/aiub-notice-watcher/releases).
-> Verify the download with `AIUB-Notices-v1.0.0-release.apk.sha256`.
+> Verify the download with `AIUB-Notices-v1.1.0-release.apk.sha256`.
+
+## How to Install (Android)
+
+1. **Download the APK** from the link above (on your phone).
+2. Tap **Allow from this source** when Android asks about installing from
+   the browser/files app (one-time permission for sideloaded apps).
+3. Tap **Install**, then open **AIUB Notices** from your app drawer.
+
+> 💡 **Xiaomi / Realme / Vivo users:** if pushes seem delayed, set this
+> app's Battery Saver to **No restrictions** in phone Settings
+> (Settings → Apps → AIUB Notices → Battery → No restrictions) so
+> Android doesn't defer the ~15-minute alerts.
 
 ## Key features
 

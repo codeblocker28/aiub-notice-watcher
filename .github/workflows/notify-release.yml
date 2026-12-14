@@ -1,0 +1,82 @@
+name: Notify release update
+
+# Pushes an app_update FCM message to the all_notices topic when a new
+# GitHub Release is published, so installed apps can prompt users to
+# update. The v1.1.0 bootstrap release is intentionally skipped: v1.0.0
+# installs lack the app_update receiver, and every release from v1.2.0
+# onward reaches users who already have it. Manual workflow_dispatch
+# always sends (optional title/body announcement pushes).
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      title:
+        description: "Notification title (optional; default derived from the release tag)"
+        required: false
+        type: string
+      body:
+        description: "Notification body (optional)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    # Skip drafts, prereleases, and the v1.1.0 bootstrap release.
+    # Manual dispatch always sends.
+    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.release && !github.event.release.draft && !github.event.release.prerelease && github.event.release.tag_name != 'v1.1.0') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Send app_update push to all_notices
+        env:
+          # Repo secret holding the Firebase service-account JSON key
+          # (same secret the watcher cron uses).
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_BODY: ${{ inputs.body }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from firebase_admin import credentials, initialize_app, messaging
+
+          raw = os.environ["FIREBASE_SERVICE_ACCOUNT"].strip()
+          if raw.startswith("{"):
+              cred = credentials.Certificate(json.loads(raw))
+          else:
+              cred = credentials.Certificate(raw)
+          initialize_app(cred)
+
+          tag = os.environ.get("RELEASE_TAG") or ""
+          title = os.environ.get("INPUT_TITLE") or (
+              f"AIUB Notices {tag} Available" if tag else "AIUB Notices Update Available"
+          )
+          body = os.environ.get("INPUT_BODY") or (
+              "New bug fixes & features pushed. Tap to install the latest app."
+          )
+          message = messaging.Message(
+              notification=messaging.Notification(title=title, body=body),
+              data={"type": "app_update", "version": tag or "latest"},
+              topic="all_notices",
+              android=messaging.AndroidConfig(priority="high"),
+          )
+          print(f"Sending app_update push: title={title!r} version={tag or 'latest'}")
+          print("FCM message id:", messaging.send(message))
+          PY
