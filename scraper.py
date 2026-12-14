@@ -91,6 +91,7 @@ MAX_TITLE_CHARS = 500
 MAX_DATE_CHARS = 64
 MAX_ATTACHMENTS = 50
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024  # 5 MiB per fetched page, streamed
+MAX_FETCH_SECONDS = 30  # total wall-clock budget per fetch (slow-drip defence)
 MAX_REDIRECTS = 5
 # FCM topic names: https://firebase.google.com/docs/cloud-messaging/topic-messaging
 TOPIC_RE = re.compile(r"^[A-Za-z0-9\-_.~%]{1,900}$")
@@ -118,7 +119,16 @@ def normalize_details_url(url: str) -> str:
     absolute = urljoin(BASE_URL, url).split("#", 1)[0]
     parsed = urlparse(absolute)
     path = parsed.path.rstrip("/") or "/"
-    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
+    # Rebuild the authority from the hostname alone: an explicit default
+    # port (:443) or case in the host must not change the SHA-256 ID for
+    # the same notice (previously ":443" produced a duplicate doc).
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:  # malformed port - keep raw netloc (callers validate first)
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}{path}"
+    netloc = host if port in (None, 443) else f"{host}:{port}"
+    return f"{parsed.scheme.lower()}://{netloc}{path}"
 
 
 def notice_id_for(details_url: str) -> str:
@@ -210,6 +220,7 @@ def _fetch_once(session: requests.Session, url: str) -> str:
     current = aiub_https_url(url)
     if current is None:
         raise ValueError(f"refusing to fetch non-AIUB URL: {url[:200]!r}")
+    deadline = time.monotonic() + MAX_FETCH_SECONDS
     for _ in range(MAX_REDIRECTS + 1):
         with session.get(
             current, timeout=30, verify=True, allow_redirects=False, stream=True
@@ -226,6 +237,13 @@ def _fetch_once(session: requests.Session, url: str) -> str:
             response.raise_for_status()
             body = bytearray()
             for chunk in response.iter_content(chunk_size=65_536):
+                # Total-deadline check: requests' timeout bounds the gap
+                # between bytes, so a slow-drip peer could otherwise hold
+                # the run open far beyond MAX_FETCH_SECONDS.
+                if time.monotonic() > deadline:
+                    raise requests.RequestException(
+                        f"fetch exceeded {MAX_FETCH_SECONDS}s budget: {current}"
+                    )
                 body.extend(chunk)
                 if len(body) > MAX_RESPONSE_BYTES:
                     raise requests.RequestException(
@@ -286,6 +304,14 @@ def parse_list_page(html: str, page_url: str) -> list[NoticeRef]:
 
 def parse_detail_page(html: str, ref: NoticeRef) -> dict:
     """Extract full title, summary and attachment URLs from a Details page."""
+    # Defence in depth: never trust the caller-supplied ref URL. The list
+    # parser already allowlists it, but a programmatically constructed
+    # ref (future caller, test, refactor) must not be able to store an
+    # off-allowlist detailsUrl into Firestore.
+    validated_details_url = aiub_https_url(ref.details_url)
+    if validated_details_url is None:
+        raise ValueError(f"refusing non-AIUB details URL: {ref.details_url[:200]!r}")
+    details_url = normalize_details_url(validated_details_url)
     soup = BeautifulSoup(html, "lxml")
 
     title_el = soup.select_one(FULL_TITLE_SELECTOR) or soup.select_one("h1")
@@ -324,7 +350,7 @@ def parse_detail_page(html: str, ref: NoticeRef) -> dict:
     for a in scope.select("a[href]"):
         href = a["href"]
         if UPLOADS_PATH_FRAGMENT in href.lower():
-            absolute = aiub_https_url(href, ref.details_url)
+            absolute = aiub_https_url(href, details_url)
             if absolute is not None and absolute not in attachments:
                 attachments.append(absolute)
                 if len(attachments) >= MAX_ATTACHMENTS:
@@ -340,7 +366,7 @@ def parse_detail_page(html: str, ref: NoticeRef) -> dict:
         "id": ref.notice_id,
         "title": full_title,
         "summary": summary,
-        "detailsUrl": ref.details_url,
+        "detailsUrl": details_url,
         "pdfUrls": pdf_urls,
         "attachmentUrls": attachments,
         "dateRaw": ref.date_raw,
