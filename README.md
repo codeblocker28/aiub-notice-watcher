@@ -10,10 +10,10 @@ app**. New notices land on your phone in ~15 minutes, and everything works
 offline once synced.
 
 > 📱 **Download the Android app:**
-> **[AIUB-Notices-v1.1.0-release.apk](https://github.com/codeblocker28/aiub-notice-watcher/releases/latest/download/AIUB-Notices-v1.1.0-release.apk)**
+> **[AIUB-Notices-v1.2.0-release.apk](https://github.com/codeblocker28/aiub-notice-watcher/releases/latest/download/AIUB-Notices-v1.2.0-release.apk)**
 > (Android 8.0 / API 26 or later) — or browse the
 > [Releases page](https://github.com/codeblocker28/aiub-notice-watcher/releases).
-> Verify the download with `AIUB-Notices-v1.1.0-release.apk.sha256`.
+> Verify the download with `AIUB-Notices-v1.2.0-release.apk.sha256`.
 
 ## How to Install (Android)
 
