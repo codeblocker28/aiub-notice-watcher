@@ -73,7 +73,7 @@ jobs:
           )
           message = messaging.Message(
               notification=messaging.Notification(title=title, body=body),
-              data={"type": "app_update", "version": tag or "latest"},
+              data={"type": "app_update", "version": tag or "latest", "title": title, "body": body},
               topic="all_notices",
               android=messaging.AndroidConfig(priority="high"),
           )
